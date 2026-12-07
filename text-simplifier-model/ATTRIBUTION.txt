@@ -1,0 +1,2 @@
+Fine-tuned google/flan-t5-small on synthetic scientific-text rewrites from IoakeimE.
+Datasets listed as CC BY 4.0.
