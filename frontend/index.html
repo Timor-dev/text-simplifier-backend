@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Text Simplifier</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <div class="brand"><span class="logo">T</span> Text Simplifier</div>
+  <div class="row"><span class="status" id="status"><i></i><em>Checking server...</em></span><span class="tag">Graduation Project</span></div>
+</header>
+<main>
+  <section class="hero">
+    <h1>Make scientific text easy to read</h1>
+    <p>Paste a hard paragraph or upload a PDF. The model scores how difficult it is, then rewrites it in simpler words or boils it down to short bullet points.</p>
+  </section>
+
+  <section class="card">
+    <div class="row between">
+      <label for="input">Your text</label>
+      <div class="row">
+        <button class="link" id="sample">Use sample abstract</button>
+        <input type="file" id="pdf" accept="application/pdf,.pdf" hidden>
+        <button class="ghost small" id="pdfBtn">Upload PDF</button>
+      </div>
+    </div>
+    <div class="note hidden" id="fileNote"></div>
+    <textarea id="input" placeholder="Paste a scientific or academic paragraph here..."></textarea>
+    <div class="options">
+      <div class="seg" id="modeSeg">
+        <button class="on" data-mode="simplify">Simplify text</button>
+        <button data-mode="bullets">Short bullet points</button>
+      </div>
+      <label class="muted hidden" id="nWrap">Bullets
+        <select id="nBullets"><option value="">Auto</option><option>3</option><option>4</option><option>5</option><option>6</option><option>8</option></select>
+      </label>
+    </div>
+    <div class="row between">
+      <span class="muted" id="count">0 words</span>
+      <div class="row">
+        <button class="ghost" id="clear">Clear</button>
+        <button class="primary" id="go">Analyze &amp; Simplify</button>
+      </div>
+    </div>
+  </section>
+
+  <section id="loading" class="card hidden"><div class="spinner"></div> Model is working...</section>
+
+  <section id="results" class="hidden">
+    <div class="grid">
+      <div class="card">
+        <h2>1. Scoring <small>difficulty of your text</small></h2>
+        <div class="gauge"><div class="bar"><div class="mark" id="markBefore"></div></div>
+          <div class="ticks"><span>Easy</span><span>Medium</span><span>Hard</span></div></div>
+        <div class="score"><b id="scoreBefore">-</b><span id="levelBefore" class="pill">-</span></div>
+        <p class="muted">Scale 0.6 (very easy) to 28 (hard academic).</p>
+      </div>
+      <div class="card">
+        <h2>2. Result <small>after simplification</small></h2>
+        <div class="gauge"><div class="bar"><div class="mark after" id="markAfter"></div></div>
+          <div class="ticks"><span>Easy</span><span>Medium</span><span>Hard</span></div></div>
+        <div class="score"><b id="scoreAfter">-</b><span id="levelAfter" class="pill">-</span></div>
+        <p class="muted" id="delta"></p>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="row between">
+        <h2 id="resTitle">Simplified text</h2>
+        <div class="row"><button class="ghost" id="dl">Download .txt</button><button class="ghost" id="copy">Copy</button></div>
+      </div>
+      <div id="bulletsBox" class="hidden"><h3>Key points</h3><ul id="bullets"></ul></div>
+      <div class="compare">
+        <div><h3>Original</h3><p id="orig"></p></div>
+        <div id="simpleCol"><h3 id="simpleTitle">Simplified</h3><p id="simple" class="out"></p></div>
+      </div>
+      <div class="stats">
+        <div><b id="wBefore">-</b><span>words before</span></div>
+        <div><b id="wAfter">-</b><span>words after</span></div>
+        <div><b id="cut">-</b><span>shorter</span></div>
+        <div><b id="rt">-</b><span>reading time saved</span></div>
+      </div>
+    </div>
+  </section>
+</main>
+<footer>Text Simplifier &middot; Graduation Project &middot; <span id="modelName"></span></footer>
+<script src="api.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
