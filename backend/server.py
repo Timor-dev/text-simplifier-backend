@@ -3,7 +3,7 @@
 #       uvicorn server:app --port 8000
 #
 # Model loading (automatic):
-#   1. folder  ./text-simplifier-model  (unzip text-simplifier-model.zip here)  -> "finetuned"
+#   1. Hugging Face repo Timor21/text-simplifier-model (or MODEL_NAME env var) -> "finetuned"
 #   2. env USE_BASE_MODEL=1 -> plain google/flan-t5-small (for testing only)    -> "base"
 #   3. otherwise a small rule-based stub (no model needed)                      -> "stub"
 #
@@ -18,7 +18,6 @@ import math
 import os
 import re
 from collections import Counter
-from pathlib import Path
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -27,7 +26,7 @@ from pydantic import BaseModel
 app = FastAPI()
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
-MODEL_DIR = Path(os.environ.get("MODEL_DIR", Path(__file__).parent / "text-simplifier-model"))
+MODEL_NAME = os.environ.get("MODEL_NAME", "Timor21/text-simplifier-model")
 PREFIX = "Simplify this scientific text: "  # must match the training notebook
 MAX_CHARS = 60000
 MAX_PDF_BYTES = 15 * 1024 * 1024
@@ -40,8 +39,8 @@ class Engine:
         self.kind = "stub"
         self.tok = self.model = None
         name = None
-        if MODEL_DIR.exists():
-            name, self.kind = str(MODEL_DIR), "finetuned"
+        if MODEL_NAME:
+            name, self.kind = MODEL_NAME, "finetuned"
         elif os.environ.get("USE_BASE_MODEL") == "1":
             name, self.kind = "google/flan-t5-small", "base"
         if name:
