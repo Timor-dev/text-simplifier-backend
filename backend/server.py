@@ -1,18 +1,4 @@
-# server.py - Text Simplifier API (FastAPI)
-# Run:  pip install -r requirements.txt
-#       uvicorn server:app --port 8000
-#
-# Model loading (automatic):
-#   1. Hugging Face repo Timor21/text-simplifier-model (or MODEL_NAME env var) -> "finetuned"
-#   2. env USE_BASE_MODEL=1 -> plain google/flan-t5-small (for testing only)    -> "base"
-#   3. otherwise a small rule-based stub (no model needed)                      -> "stub"
-#
-# Endpoints
-#   POST /simplify     {"text", "mode"?: "simplify"|"bullets", "bullets"?: int}
-#                      -> {"scoreBefore","simplified","scoreAfter","bullets","mode","model","chunks"}
-#   POST /extract-pdf  multipart file=<pdf>  -> {"text","pages","words"}
-#   GET  /health
-
+# Text Simplifier API for CPU deployment. Run one Uvicorn worker.
 import io
 import unicodedata
 from threading import Lock
@@ -103,62 +89,186 @@ CHUNK_WORDS = 170  # model was trained on ~384 tokens, so keep each piece short
 
 
 # ---------------------------------------------------------------- model
-class Engine:
-    def __init__(self):
-        self.kind = "stub"
-        self.load_error = None
-        self.tok = self.model = None
-        use_base = os.environ.get("USE_BASE_MODEL") == "1"
-        name = "google/flan-t5-small" if use_base else MODEL_NAME
-        if not name:
-            return
-        opts = {"subfolder": MODEL_SUBFOLDER} if MODEL_SUBFOLDER and not use_base else {}
-        try:
-            from transformers import AutoModelForSeq2SeqLM, T5TokenizerFast
-            tok = T5TokenizerFast.from_pretrained(name, **opts)
-            if not tok.is_fast:
-                raise RuntimeError("Fast tokenizer required")
-            model = AutoModelForSeq2SeqLM.from_pretrained(name, **opts).eval()
-            self.model, self.tok = model, tok
-            self.kind = "base" if name == "google/flan-t5-small" else "finetuned"
-        except Exception as exc:
-            self.load_error = type(exc).__name__
-            print("Could not load model, using stub:", exc, flush=True)
+import hashlib
+import json
+import tempfile
+import urllib.request
+import time
+from pathlib import Path
+from threading import Thread
+os.environ["OPENBLAS_NUM_THREADS"] = "1"
+import numpy as np
+from tokenizers import Tokenizer
 
-    def rewrite(self, text: str) -> str:
-        if self.model is None:
-            return stub_rewrite(text)
-        import torch
-        enc = self.tok(PREFIX + text, return_tensors="pt", truncation=True, max_length=384)
-        with inference_lock, torch.inference_mode():
-            ids = self.model.generate(**enc, max_new_tokens=200, num_beams=4, num_return_sequences=4, use_cache=True)
-        return select_rewrite(text, self.tok.batch_decode(ids, skip_special_tokens=True))
-
-
-SWAPS = {
-    "utilize": "use", "utilise": "use", "demonstrate": "show", "demonstrates": "shows",
-    "demonstrating": "showing", "subsequently": "then", "methodology": "method",
-    "approximately": "about", "significant": "large", "facilitate": "help", "investigate": "study",
-    "investigation": "study", "furthermore": "also", "moreover": "also", "however": "but",
-    "in order to": "to", "a plethora of": "many", "numerous": "many", "obtain": "get",
-    "exhibit": "show", "mitigate": "reduce", "mitigates": "reduces", "preserving": "keeping",
-    "conventional": "usual", "heterogeneous": "mixed", "substantial": "large", "commence": "start",
-    "additionally": "also", "consequently": "so", "therefore": "so", "approximate": "rough",
-    "propose": "suggest", "employ": "use", "employs": "uses", "novel": "new", "framework": "system",
+# The implementation and hashes below are specific to the project's T5 checkpoint.
+HASHES = {
+    "model.safetensors": "653f4f89984bdc440aede51b08bd7f66d79151e1e81ac539c316ec96b3361c90",
+    "tokenizer.json": "180a07e3730d07544f558f04afbeec6524c24b5c2eadbfa7aa74dd2578019e3f",
 }
 
 
-def stub_rewrite(text: str) -> str:
-    out = text
-    for k in sorted(SWAPS, key=len, reverse=True):
-        out = re.sub(r"\b" + re.escape(k) + r"\b", SWAPS[k], out, flags=re.I)
-    out = re.sub(r"(^|[.!?]\s+)([a-z])", lambda m: m.group(1) + m.group(2).upper(), out)
-    return out
+def asset(filename):
+    folder = Path(os.getenv("T5_CACHE", "/tmp/timor-t5-v1"))
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / filename
+    def valid(p):
+        h = hashlib.sha256()
+        with p.open("rb") as f:
+            for block in iter(lambda: f.read(1024*1024), b""):
+                h.update(block)
+        return h.hexdigest() == HASHES[filename]
+    if path.exists() and valid(path):
+        return path
+    url = f"https://huggingface.co/{MODEL_NAME}/resolve/main/{MODEL_SUBFOLDER}/{filename}"
+    with tempfile.NamedTemporaryFile(dir=folder, delete=False) as f:
+        tmp = Path(f.name)
+    try:
+        with urllib.request.urlopen(url, timeout=150) as stream, tmp.open("wb") as f:
+            for block in iter(lambda: stream.read(1024*1024), b""):
+                f.write(block)
+        if not valid(tmp):
+            raise ValueError("Checkpoint checksum mismatch")
+        tmp.replace(path)
+        return path
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def relative_bias(w, n, decoder):
+    distance = np.arange(n)[None, :] - np.arange(n)[:, None]
+    if decoder:
+        distance = distance[-1:]
+    bins = 32 if decoder else 16
+    d = np.abs(distance)
+    half = bins // 2
+    far = half + (np.log(np.maximum(d, half)/half) / np.log(128/half) * half).astype(int)
+    indices = np.where(d < half, d, np.minimum(far, bins-1))
+    if not decoder:
+        indices += (distance > 0) * bins
+    return w[indices].transpose(2,0,1)
+
+
+class Engine:
+    def __init__(self):
+        self.kind = "loading"
+        self.load_error = None
+        self.tok = None
+
+    def load(self):
+        for attempt in range(3):
+            try:
+                self.tok = Tokenizer.from_file(str(asset("tokenizer.json")))
+                path = asset("model.safetensors")
+                with path.open("rb") as f:
+                    size = int.from_bytes(f.read(8), "little")
+                    header = json.loads(f.read(size))
+                self.w = {}
+                for name, info in header.items():
+                    if name == "__metadata__":
+                        continue
+                    if info["dtype"] != "F32":
+                        raise ValueError("Unexpected weight precision")
+                    self.w[name.removesuffix(".weight")] = np.memmap(
+                        path, dtype="<f4", mode="r", shape=tuple(info["shape"]),
+                        offset=8 + size + info["data_offsets"][0])
+                self.forward(np.array([[0]]), "decoder", np.zeros((1,1,512),np.float32), {})
+                self.load_error = None
+                self.kind = "finetuned"
+                return
+            except Exception as exc:
+                self.load_error = type(exc).__name__
+                print("Checkpoint load error", self.load_error, flush=True)
+                if attempt < 2:
+                    time.sleep(10)
+        self.kind = "unavailable"
+
+    def forward(self, ids, side, memory, cache):
+        w = self.w
+        x = np.asarray(w["shared"][ids])
+        batch, length = ids.shape
+        dec = side == "decoder"
+        count = 1 + cache[0][0].shape[2] if dec and 0 in cache else length
+        bias = relative_bias(w[side+".block.0.layer.0.SelfAttention.relative_attention_bias"], count, dec)
+
+        def norm(a, key):
+            return a / np.sqrt(np.mean(a*a, axis=-1, keepdims=True)+1e-6) * w[key]
+        for i in range(8):
+            root = f"{side}.block.{i}.layer."
+            for cross in range(2 if dec else 1):
+                layer = root + str(cross) + "."
+                key = layer + ("EncDecAttention." if cross else "SelfAttention.")
+                a = norm(x, layer+"layer_norm")
+                def project(t, label):
+                    return (t @ w[key+label].T).reshape(t.shape[0],-1,6,64).transpose(0,2,1,3)
+                q = project(a,"q")
+                if cross and key in cache:
+                    k,v = cache[key]
+                else:
+                    z = memory if cross else a
+                    k,v = project(z,"k"), project(z,"v")
+                    if cross:
+                        cache[key] = k,v
+                    elif dec:
+                        if i in cache:
+                            k,v = [np.concatenate((old,new),axis=2) for old,new in zip(cache[i],(k,v))]
+                        cache[i] = k,v
+                att = q @ k.swapaxes(-2,-1)
+                if not cross:
+                    att += bias
+                att -= att.max(axis=-1,keepdims=True)
+                np.exp(att,out=att)
+                att /= att.sum(axis=-1,keepdims=True)
+                out = (att @ v).transpose(0,2,1,3).reshape(batch,length,384)
+                x += out @ w[key+"o"].T
+            layer = root + ("2." if dec else "1.")
+            a = norm(x, layer+"layer_norm")
+            key = layer+"DenseReluDense."
+            z = a @ w[key+"wi_0"].T
+            gate = 0.5*z*(1+np.tanh(0.79788456*(z+0.044715*z*z*z)))
+            x += (gate*(a @ w[key+"wi_1"].T)) @ w[key+"wo"].T
+        return norm(x, side+".final_layer_norm")
+
+    def rewrite(self, text):
+        with inference_lock:
+            ids = self.tok.encode(PREFIX+text).ids
+            memory = self.forward(np.array([ids]), "encoder", None, {})
+            cache = {}
+            beams = [[0]]
+            scores = np.zeros(1, dtype=np.float32)
+            finished = []
+            for step in range(1,201):
+                last = np.array([[b[-1]] for b in beams])
+                state = self.forward(last, "decoder", memory, cache)
+                logits = state[:,0] @ self.w["lm_head"].T
+                logits -= logits.max(axis=1, keepdims=True)
+                logits -= np.log(np.exp(logits).sum(axis=1,keepdims=True))
+                total = (logits + scores[:,None]).ravel()
+                top = np.argpartition(-total, 8)[:8]
+                next_beams, parents, values = [], [], []
+                for rank, idx in enumerate(top[np.argsort(-total[top])]):
+                    parent, token = divmod(int(idx), logits.shape[1])
+                    if token == 1:
+                        if rank < 4:
+                            finished.append((float(total[idx])/step, beams[parent][1:]))
+                        continue
+                    parents.append(parent)
+                    values.append(total[idx])
+                    next_beams.append(beams[parent]+[token])
+                    if len(parents)==4:
+                        break
+                beams, scores = next_beams, np.array(values)
+                finished.sort(reverse=True)
+                if len(finished)>=4 and finished[3][0] >= scores[0]/step:
+                    break
+                for i in range(8):
+                    cache[i] = tuple(t[parents] for t in cache[i])
+            if not finished:
+                return safe_fallback(text)
+            return select_rewrite(text, [self.tok.decode(t) for _,t in finished[:4]])
 
 
 engine = Engine()
-
-
+Thread(target=engine.load, daemon=True).start()
 # ---------------------------------------------------------------- text helpers
 def clean(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
@@ -218,7 +328,7 @@ def chunk(text: str, limit=CHUNK_WORDS):
 
 def simplify_long(text: str):
     def fit(part):
-        if engine.tok is None or len(engine.tok(PREFIX + part)["input_ids"]) <= 384:
+        if engine.tok is None or len(engine.tok.encode(PREFIX + part).ids) <= 384:
             yield part
             return
         words = part.split()
@@ -347,7 +457,7 @@ class Req(BaseModel):
 
 @app.get("/health")
 def health():
-    return {"ok": True, "model": engine.kind, "version": "bilingual-2", "load_error": engine.load_error}
+    return {"ok": True, "model": engine.kind, "version": "bilingual-lite-1", "load_error": engine.load_error}
 
 
 @app.post("/simplify")
@@ -362,6 +472,8 @@ def run(req: Req):
         raise HTTPException(422, "Invalid mode or bullet count.")
     if is_arabic(text):
         return process_arabic(raw, req.mode, req.bullets)
+    if engine.kind != "finetuned":
+        raise HTTPException(503, "English model is " + engine.kind + ". Please retry shortly.")
     before = score(text)
     base = {"scoreBefore": before, "model": engine.kind, "mode": req.mode}
     if req.mode == "bullets":
