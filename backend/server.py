@@ -1,6 +1,7 @@
 # Text Simplifier API for CPU deployment. Run one Uvicorn worker.
 import io
 import unicodedata
+from contextlib import contextmanager
 from threading import Lock
 import math
 import os
@@ -16,6 +17,17 @@ os.environ.setdefault("HF_HUB_DOWNLOAD_TIMEOUT", "150")
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 inference_lock = Lock()
+
+
+@contextmanager
+def inference_slot(wait_seconds=None):
+    acquired = inference_lock.acquire() if wait_seconds is None else inference_lock.acquire(timeout=wait_seconds)
+    try:
+        yield acquired
+    finally:
+        if acquired:
+            inference_lock.release()
+
 
 
 PHRASES = {
@@ -228,15 +240,23 @@ class Engine:
             x += (gate*(a @ w[key+"wi_1"].T)) @ w[key+"wo"].T
         return norm(x, side+".final_layer_norm")
 
-    def rewrite(self, text):
-        with inference_lock:
+    def rewrite(self, text, deadline=None):
+        wait_seconds = None if deadline is None else max(0, min(1.0, deadline - time.monotonic()))
+        with inference_slot(wait_seconds) as acquired:
+            if not acquired or (deadline is not None and time.monotonic() >= deadline):
+                return None
             ids = self.tok.encode(PREFIX+text).ids
+            if deadline is not None and len(ids) > 96:
+                return None
             memory = self.forward(np.array([ids]), "encoder", None, {})
             cache = {}
             beams = [[0]]
             scores = np.zeros(1, dtype=np.float32)
             finished = []
-            for step in range(1,201):
+            max_steps = 64 if deadline is not None else 200
+            for step in range(1, max_steps + 1):
+                if deadline is not None and time.monotonic() >= deadline:
+                    break
                 last = np.array([[b[-1]] for b in beams])
                 state = self.forward(last, "decoder", memory, cache)
                 logits = state[:,0] @ self.w["lm_head"].T
@@ -263,7 +283,7 @@ class Engine:
                 for i in range(8):
                     cache[i] = tuple(t[parents] for t in cache[i])
             if not finished:
-                return safe_fallback(text)
+                return None if deadline is not None else safe_fallback(text)
             return select_rewrite(text, [self.tok.decode(t) for _,t in finished[:4]])
 
 
@@ -419,7 +439,7 @@ def protect_terms(source, best):
 def bullets_for(text: str, n=None):
     sents = sentences(text)
     if not sents:
-        return []
+        return [], "server_extract"
     total = sum(len(s.split()) for s in sents)
     if n is None:
         n = max(3, min(8, round(total / 60)))
@@ -439,13 +459,39 @@ def bullets_for(text: str, n=None):
         if re.search(r"\b(we|show|found|result|propose|conclude|achiev|improv|\d+%|percent)", s.lower()):
             sc *= 1.2
         scored.append((sc, i))
-    pick = sorted(i for _, i in sorted(scored, reverse=True)[:n])
-    out = []
-    for i in pick:
-        b = sents[i].strip()
-        if b:
-            out.append(simplify_long(b)[0].rstrip("."))
-    return [b[:1].upper() + b[1:] for b in out]
+    ranked = [i for _, i in sorted(scored, reverse=True)]
+    if not ranked:
+        ranked = list(range(len(sents)))
+    pick = ranked[:n]
+    limitation = re.compile(
+        r"\b(?:did not (?:measure|test|include|assess|determine|establish|evaluate)|"
+        r"(?:was|were) not (?:measured|tested|assessed)|"
+        r"cannot establish|only one|limited to|false alarms|side effects)\b", re.I
+    )
+    if n >= 3 and not any(limitation.search(sents[i]) for i in pick):
+        constraint = next((i for i in ranked[n:] if limitation.search(sents[i])), None)
+        if constraint is not None:
+            # Keep a result and reserve a place for an explicit limitation.
+            displaced = next((i for i in reversed(pick) if not re.search(r"\d", sents[i])), pick[-1])
+            pick[pick.index(displaced)] = constraint
+    out = {i: sents[i].strip() for i in sorted(pick)}
+    if engine.kind != "finetuned":
+        return list(out.values()), "server_extract"
+
+    # Rewrite at most one short, high-ranked point. Keep measurements and
+    # limitations verbatim when a descriptive point is available.
+    candidate = next((
+        i for i in ranked if i in out
+        and not re.search(r"\d", out[i]) and not limitation.search(out[i])
+        and len(out[i].split()) <= 42
+    ), None)
+    if candidate is not None:
+        rewritten = engine.rewrite(out[candidate], deadline=time.monotonic() + 10.0)
+        if rewritten and rewritten.strip() != out[candidate]:
+            out[candidate] = rewritten.strip()
+            return list(out.values()), "finetuned"
+    return list(out.values()), "server_extract"
+
 
 
 # ---------------------------------------------------------------- API
@@ -457,7 +503,7 @@ class Req(BaseModel):
 
 @app.get("/health")
 def health():
-    return {"ok": True, "model": engine.kind, "version": "bilingual-lite-1", "load_error": engine.load_error}
+    return {"ok": True, "model": engine.kind, "version": "bilingual-lite-2", "load_error": engine.load_error}
 
 
 @app.post("/simplify")
@@ -472,16 +518,17 @@ def run(req: Req):
         raise HTTPException(422, "Invalid mode or bullet count.")
     if is_arabic(text):
         return process_arabic(raw, req.mode, req.bullets)
-    if engine.kind != "finetuned":
-        raise HTTPException(503, "English model is " + engine.kind + ". Please retry shortly.")
     before = score(text)
     base = {"scoreBefore": before, "model": engine.kind, "mode": req.mode}
     if req.mode == "bullets":
-        bl = bullets_for(raw, req.bullets)
+        bl, method = bullets_for(raw, req.bullets)
         if not bl:
-            bl = [text.rstrip(".")]
-        joined = ". ".join(bl) + "."
-        return {**base, "simplified": joined, "bullets": bl, "scoreAfter": score(joined), "chunks": 1}
+            bl = [text]
+        joined = " ".join(point if point.endswith((".", "!", "?")) else point + "." for point in bl)
+        return {**base, "model": method, "simplified": joined, "bullets": bl,
+                "scoreAfter": score(joined), "chunks": 1}
+    if engine.kind != "finetuned":
+        raise HTTPException(503, "English model is " + engine.kind + ". Please retry shortly.")
     # Model 1 gate: only hard text goes to the simplifier
     if before < 8:
         return {**base, "simplified": text, "bullets": [], "scoreAfter": before, "chunks": 0, "gated": True}
