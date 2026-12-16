@@ -31,6 +31,13 @@ def inference_slot(wait_seconds=None):
 
 
 PHRASES = {
+    "في وقت متأخر من بعد الظهر": "في أواخر بعد الظهر",
+    "في وقت متأخر بعد الظهر": "في أواخر بعد الظهر",
+    "خلال فترة صيفية": "خلال الصيف",
+    "في المواقع التي شملتها التجربة": "في مواقع التجربة",
+    "كانت كمية المحصول متقاربة بين المجموعتين": "تقاربت كمية المحصول بين المجموعتين",
+    "لم تمتد التجربة لأكثر من موسم زراعي واحد": "لم تتجاوز التجربة موسمًا زراعيًا واحدًا",
+    "في هواء الفصل المزود بجهاز التنقية": "في الفصل المزود بالمنقّي",
     "في الوقت الراهن": "الآن", "في الوقت الحالي": "الآن",
     "في حالة عدم": "عند عدم", "على الرغم من أن": "رغم أن",
     "فيما يتعلق": "بخصوص",
@@ -73,10 +80,12 @@ def words_per_sentence(text):
 
 def arabic_phrase_rewrite(sentence):
     out = PATTERN.sub(lambda m: PHRASES[m[0]], sentence)
+    out = PATTERN.sub(lambda m: PHRASES[m[0]], out)
     out = re.sub(r"،\s+(?=وهذا يؤدي إلى|ولذلك|لذلك|لكن |كما أن )", ". ", out)
     out = re.sub(r"،\s+لأن\s+", ". والسبب أن ", out)
     out = re.sub(r"،\s+بينما\s+", ". وفي المقابل، ", out)
-    return out if words_per_sentence(out) <= words_per_sentence(sentence) else sentence
+    return out if (len(out.split()) <= len(sentence.split())
+                   and words_per_sentence(out) <= words_per_sentence(sentence)) else sentence
 
 
 def process_arabic(text, mode, count):
@@ -630,7 +639,7 @@ class Req(BaseModel):
 
 @app.get("/health")
 def health():
-    return {"ok": True, "model": engine.kind, "version": "bilingual-lite-6", "load_error": engine.load_error}
+    return {"ok": True, "model": engine.kind, "version": "bilingual-lite-7", "load_error": engine.load_error}
 
 
 @app.post("/simplify")
@@ -652,7 +661,7 @@ def run(req: Req):
         if not bl:
             bl = [text]
         joined = " ".join(point if point.endswith((".", "!", "?")) else point + "." for point in bl)
-        return {**base, "model": method, "summary_version": "bilingual-lite-6", "simplified": joined, "bullets": bl,
+        return {**base, "model": method, "summary_version": "bilingual-lite-7", "simplified": joined, "bullets": bl,
                 "scoreAfter": score(joined), "chunks": 1}
     out, method = simplify_for_readability(text)
     model = "finetuned" if method == "t5_assisted" else "english_rules"
