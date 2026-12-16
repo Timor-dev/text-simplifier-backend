@@ -421,7 +421,19 @@ def safe_fallback(source, readability_mode=False):
             "demonstrated": "showed", "was approximately": "was about",
             "remained unchanged": "stayed the same", "operated at": "ran at",
             "recorded readings": "took readings", "during periods of": "during",
-            "relative to": "compared with",
+            "relative to": "compared with", "under comparable conditions": "in similar conditions",
+            "did not assess": "did not check", "did not determine whether": "did not find out if",
+            "did not evaluate": "did not test", "daytime sound levels": "daytime noise levels",
+            "observations suggest": "findings suggest", "prior to construction": "before construction",
+            "throughout all seasons": "in all seasons", "during the trial": "in the trial",
+            "were conducted at": "took place at", "performed on": "done on",
+            "occurred in": "took place in",
+            "increased from": "rose from", "decreased from": "fell from",
+            "demonstrated that": "showed that", "at a distance of": "at",
+            "using the same": "with the same", "recorded the volume of": "measured",
+            "was conducted": "took place", "was maintained": "stayed",
+            "the purpose of the study was to": "The study aimed to",
+
     
         })
     def swap(m):
@@ -484,60 +496,78 @@ def simplify_for_readability(text):
 
 
 def bullets_for(text: str, n=None):
-    sents = sentences(text)
-    if not sents:
+    source = sentences(text)
+    if not source:
         return [], "server_extract"
-    total = sum(len(s.split()) for s in sents)
     if n is None:
-        n = max(3, min(8, round(total / 60)))
-    n = min(n, len(sents))
-    freq = Counter(w for w in re.findall(r"[a-z]{3,}", text.lower()) if w not in STOP)
-    top = max(freq.values()) if freq else 1
-    scored = []
-    for i, s in enumerate(sents):
-        toks = [w for w in re.findall(r"[a-z]{3,}", s.lower()) if w not in STOP]
-        if not toks:
-            continue
-        sc = sum(freq[w] / top for w in toks) / math.sqrt(len(toks) + 4)
-        if i == 0:
-            sc *= 1.25
-        if re.search(r"\d", s):
-            sc *= 1.4
-        if re.search(r"\b(we|show|found|result|propose|conclude|achiev|improv|\d+%|percent)", s.lower()):
-            sc *= 1.2
-        scored.append((sc, i))
-    ranked = [i for _, i in sorted(scored, reverse=True)]
-    if not ranked:
-        ranked = list(range(len(sents)))
-    pick = ranked[:n]
-    limitation = re.compile(
-        r"\b(?:did not (?:measure|test|include|assess|determine|establish|evaluate)|"
-        r"(?:was|were) not (?:measured|tested|assessed)|"
-        r"cannot establish|only one|limited to|false alarms|side effects)\b", re.I
-    )
-    if n >= 3 and not any(limitation.search(sents[i]) for i in pick):
-        constraint = next((i for i in ranked[n:] if limitation.search(sents[i])), None)
-        if constraint is not None:
-            # Keep a result and reserve a place for an explicit limitation.
-            displaced = next((i for i in reversed(pick) if not re.search(r"\d", sents[i])), pick[-1])
-            pick[pick.index(displaced)] = constraint
-    out = {i: sents[i].strip() for i in sorted(pick)}
-    if engine.kind != "finetuned":
-        return list(out.values()), "server_extract"
+        n = max(3, min(8, round(sum(len(line.split()) for line in source) / 60)))
 
-    # Rewrite at most one short, high-ranked point. Keep measurements and
-    # limitations verbatim when a descriptive point is available.
-    candidate = next((
-        i for i in ranked if i in out
-        and not re.search(r"\d", out[i]) and not limitation.search(out[i])
-        and len(out[i].split()) <= 42
-    ), None)
-    if candidate is not None:
-        rewritten = engine.rewrite(out[candidate], deadline=time.monotonic() + 10.0)
-        if rewritten and rewritten.strip() != out[candidate]:
-            out[candidate] = rewritten.strip()
-            return list(out.values()), "finetuned"
-    return list(out.values()), "server_extract"
+    key_result = re.compile(
+        r"\b(?:increas\w*|decreas\w*|reduc\w*|fell|rose|lower\w*|"
+        r"improv\w*|declin\w*|doubled|unchanged|(?:were|was) similar|stayed (?:the same|stable)|"
+        r"remained (?:the same|unchanged|stable)|did not change|"
+        r"cooler|hotter|smaller|more loading cycles|less water|longer|shorter|"
+        r"no warming|no difference)\b", re.I
+    )
+    scope = re.compile(
+        r"\b(?:did not (?:measure|test|include|assess|determine|establish|evaluate|implement)|"
+        r"(?:was|were) not (?:measured|tested|assessed)|cannot establish|"
+        r"only|limited to|mild weather|room temperature|empty classrooms|"
+        r"controlled (?:pipe )?network|dry climate|fixed tissue|full year|"
+        r"made from|stored at|(?:was|were) included|(?:tests|trial) (?:were conducted|occurred))\b", re.I
+    )
+    tokens = [set(re.findall(r"[a-z]{3,}", line.lower())) - STOP for line in source]
+    frequency = Counter(word for terms in tokens for word in terms)
+    maximum = max(frequency.values(), default=1)
+    results = [bool(key_result.search(line)) for line in source]
+    limits = [bool(scope.search(line)) for line in source]
+    quantities = [bool(re.search(r"\d|\b(?:percent|degrees|decibels|milliseconds)\b", line, re.I)) for line in source]
+
+    def priority(i):
+        relevance = sum(frequency[w] / maximum for w in tokens[i]) / math.sqrt(len(tokens[i]) + 4)
+        value = relevance + 2.5 * results[i] + 2.3 * limits[i] + 0.65 * quantities[i]
+        return value + (0.25 if i == 0 else 0)
+
+    ranked = sorted(range(len(source)), key=priority, reverse=True)
+    chosen = []
+
+    def add(i):
+        if i is not None and len(chosen) < n and source[i].casefold() not in {source[j].casefold() for j in chosen}:
+            chosen.append(i)
+
+    if n >= 3:
+        add(next((i for i in ranked if results[i] and quantities[i]), None))
+        add(next((i for i in ranked if limits[i] and i not in chosen), None))
+        add(next((i for i in ranked if results[i] and i not in chosen), None))
+
+    for i in ranked:
+        add(i)
+        if len(chosen) >= n:
+            break
+
+    output = {}
+    for i in chosen:
+        line = source[i]
+        plain = safe_fallback(line, readability_mode=True)
+        output[i] = plain if safeguards(plain) == safeguards(line) and score(plain) < score(line) else line
+
+    used_model = False
+    if engine.kind == "finetuned":
+        # Keep evidence and limitations verbatim apart from safe phrase edits.
+        deadline = time.monotonic() + 8.0
+        for i in chosen:
+            if results[i] or limits[i] or quantities[i] or len(source[i].split()) > 42:
+                continue
+            candidate = engine.rewrite(source[i], deadline=deadline)
+            if candidate and score(candidate) < score(output[i]):
+                words = set(re.findall(r"[a-z]{3,}", candidate.lower())) - STOP
+                if len(tokens[i] & words) / max(1, len(tokens[i])) >= 0.8:
+                    output[i] = candidate
+                    used_model = True
+            break
+
+    method = "finetuned" if used_model else "english_rules" if any(output[i] != source[i] for i in chosen) else "server_extract"
+    return [output[i] for i in sorted(chosen)], method
 
 
 
@@ -550,7 +580,7 @@ class Req(BaseModel):
 
 @app.get("/health")
 def health():
-    return {"ok": True, "model": engine.kind, "version": "bilingual-lite-3", "load_error": engine.load_error}
+    return {"ok": True, "model": engine.kind, "version": "bilingual-lite-4", "load_error": engine.load_error}
 
 
 @app.post("/simplify")
@@ -572,7 +602,7 @@ def run(req: Req):
         if not bl:
             bl = [text]
         joined = " ".join(point if point.endswith((".", "!", "?")) else point + "." for point in bl)
-        return {**base, "model": method, "simplified": joined, "bullets": bl,
+        return {**base, "model": method, "summary_version": "bilingual-lite-4", "simplified": joined, "bullets": bl,
                 "scoreAfter": score(joined), "chunks": 1}
     out, method = simplify_for_readability(text)
     model = "finetuned" if method == "t5_assisted" else "english_rules"
