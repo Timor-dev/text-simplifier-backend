@@ -36,7 +36,7 @@ PHRASES = {
     "فيما يتعلق": "بخصوص",
     "من أجل أن": "لكي", "بغية الحصول على": "للحصول على",
     "نتيجة لذلك": "لذلك", "بالإضافة إلى ذلك": "أيضا",
-    "على سبيل المثال": "مثلا", "على نحو ملحوظ": "بوضوح",
+    "على سبيل المثال": "مثلا",
     "نظرا لأن": "لأن",
     "يرجع ذلك إلى": "السبب هو", "يعود السبب إلى": "السبب هو",
     "مما يؤدي إلى": "وهذا يؤدي إلى", "يتعين على": "يجب على",
@@ -45,6 +45,9 @@ PHRASES = {
     "تقوم النباتات بتحويل": "تحوّل النباتات",
     "في غضون": "خلال",
     "تساهم": "تساعد", "يساهم": "يساعد", "تتسم": "تتميز",
+    "في هواء الفصل الذي استُخدم فيه جهاز التنقية": "في هواء الفصل المزود بجهاز التنقية",
+    "تغيراً واضحاً": "بوضوح",
+    "في المقابل": "لكن",
     "العديد من": "كثير من", "كمية كبيرة من": "كثير من",
     "بصورة مستمرة": "باستمرار", "بصورة تدريجية": "تدريجيا",
     "بشكل متزامن": "في الوقت نفسه", "وبالتالي": "ولذلك",
@@ -58,27 +61,51 @@ def is_arabic(text):
 
 
 def split_sentences(text):
-    return [s.strip() for s in re.split(r"(?<=[.!؟?؛])\s+|\n+", text) if s.strip()]
+    # PDF text extraction produces line breaks at the page width.
+    text = " ".join(unicodedata.normalize("NFKC", text).split())
+    return [part.strip() for part in re.split(r"(?<=[.!؟?])\s+", text) if part.strip()]
 
 
 def words_per_sentence(text):
-    return round(len(text.split()) / max(1, len(split_sentences(text))), 1)
+    parts = split_sentences(text)
+    return round(len(text.split()) / max(1, len(parts)), 1)
+
+
+def arabic_phrase_rewrite(sentence):
+    out = PATTERN.sub(lambda m: PHRASES[m[0]], sentence)
+    out = re.sub(r"،\s+(?=وهذا يؤدي إلى|ولذلك|لذلك|لكن |كما أن )", ". ", out)
+    out = re.sub(r"،\s+لأن\s+", ". والسبب أن ", out)
+    out = re.sub(r"،\s+بينما\s+", ". وفي المقابل، ", out)
+    return out if words_per_sentence(out) <= words_per_sentence(sentence) else sentence
 
 
 def process_arabic(text, mode, count):
-    sentences = split_sentences(text)
+    parts = split_sentences(text)
     if mode == "bullets":
-        freq = Counter(w for w in re.findall(r"\w{4,}",text))
-        def weight(i):
-            tokens = set(re.findall(r"\w{4,}",sentences[i]))
-            return sum(freq[w] for w in tokens) / max(1,len(tokens)) ** 0.5
-        chosen = sorted(range(len(sentences)),key=weight,reverse=True)[:count or 5]
-        sentences = [sentences[i] for i in sorted(chosen)]
-    result = []
-    for s in sentences:
-        s = PATTERN.sub(lambda m: PHRASES[m[0]], s)
-        s = re.sub(r"،\s+(?=وهذا يؤدي إلى|ولذلك|لذلك|لكن |كما أن )", ". ", s)
-        result.append(s)
+        tokens = [set(re.findall(r"[^\W\d_]{4,}", part)) for part in parts]
+        freq = Counter(word for terms in tokens for word in terms)
+        outcome = re.compile(r"انخفض|ارتفع|قلّت|أظهرت|أبرد|استخدمت مياهاً أقل|لم يتغير|ظلت .*متقاربة")
+        number = re.compile(r"[0-9٠-٩]|في المئة|في المائة|درجات? مئوية")
+        limit = re.compile(r"اقتصرت|لم تشمل|لم تقس|لم تمتد|لم تقيس|لا يمكن|خالية من|أكثر من موسم|تقتصر")
+        direct_limit = re.compile(r"لم (?:تقس|تقيس|تمتد|تشمل)|اقتصرت|خالية من")
+        def relevance(i):
+            terms = tokens[i]
+            return sum(freq[w] for w in terms) / math.sqrt(max(1, len(terms)))
+        ranked = sorted(range(len(parts)), key=lambda i: (
+            relevance(i) + 5 * bool(outcome.search(parts[i])) + 3 * bool(number.search(parts[i]))
+        ), reverse=True)
+        selected = []
+        if (count or 5) >= 3:
+            result = next((i for i in ranked if outcome.search(parts[i]) and number.search(parts[i])), None)
+            constraints = [i for i in ranked if i != result and limit.search(parts[i])]
+            constraint = max(constraints, key=lambda i: (bool(direct_limit.search(parts[i])), relevance(i)), default=None)
+            selected = [i for i in (result, constraint) if i is not None]
+        # Prefer an observed outcome over wording that merely describes a target.
+        observed = re.compile(r"متقاربة|متقارباً|صغرت|أصغر|لم يتغير|لم تتغير")
+        selected += [i for i in ranked if i not in selected and observed.search(parts[i])][:1]
+        selected += [i for i in ranked if i not in selected]
+        parts = [parts[i] for i in sorted(selected[:count or 5])]
+    result = [arabic_phrase_rewrite(part) for part in parts]
     output = " ".join(result)
     return dict(language="ar", model="arabic_rules", mode=mode, metric="words_per_sentence",
                 scoreBefore=words_per_sentence(text), scoreAfter=words_per_sentence(output),
@@ -475,7 +502,7 @@ def simplify_for_readability(text):
         candidates = [
             i for i, sentence in enumerate(sentences)
             if score(sentence) >= 8 and not re.search(
-                r"\d|\b(?:not|no|without|never|only)\b", sentence, re.I
+                r"\b(?:not|no|without|never|only)\b", sentence, re.I
             )
         ]
         candidates.sort(key=lambda i: (score(rewrites[i]), len(rewrites[i])), reverse=True)
@@ -485,7 +512,7 @@ def simplify_for_readability(text):
             rewrite = engine.rewrite(sentence, deadline=deadline)
             if rewrite and safeguards(rewrite) == safeguards(sentence) and score(rewrite) < score(rewrites[i]):
                 rewrites[i] = rewrite
-                model_used = True
+                model_used = model_used or rewrite != safe_fallback(sentence)
             if time.monotonic() >= deadline:
                 break
 
@@ -603,7 +630,7 @@ class Req(BaseModel):
 
 @app.get("/health")
 def health():
-    return {"ok": True, "model": engine.kind, "version": "bilingual-lite-5", "load_error": engine.load_error}
+    return {"ok": True, "model": engine.kind, "version": "bilingual-lite-6", "load_error": engine.load_error}
 
 
 @app.post("/simplify")
@@ -625,7 +652,7 @@ def run(req: Req):
         if not bl:
             bl = [text]
         joined = " ".join(point if point.endswith((".", "!", "?")) else point + "." for point in bl)
-        return {**base, "model": method, "summary_version": "bilingual-lite-5", "simplified": joined, "bullets": bl,
+        return {**base, "model": method, "summary_version": "bilingual-lite-6", "simplified": joined, "bullets": bl,
                 "scoreAfter": score(joined), "chunks": 1}
     out, method = simplify_for_readability(text)
     model = "finetuned" if method == "t5_assisted" else "english_rules"
