@@ -406,7 +406,7 @@ def select_rewrite(source, candidates):
     return protect_terms(source, best)
 
 
-def safe_fallback(source):
+def safe_fallback(source, readability_mode=False):
     # Only simple equivalents when every generated candidate fails the checks.
     replacements = {
         "utilize": "use", "utilizes": "uses", "utilized": "used",
@@ -415,6 +415,15 @@ def safe_fallback(source):
         "prior to": "before", "due to the fact that": "because",
         "furthermore": "also", "methodology": "method",
     }
+    if readability_mode:
+        replacements.update({
+            "investigated whether": "studied whether", "evaluated whether": "tested whether",
+            "demonstrated": "showed", "was approximately": "was about",
+            "remained unchanged": "stayed the same", "operated at": "ran at",
+            "recorded readings": "took readings", "during periods of": "during",
+            "relative to": "compared with",
+    
+        })
     def swap(m):
         word = replacements[m[0].lower()]
         return word.capitalize() if m[0][0].isupper() else word
@@ -434,6 +443,44 @@ def protect_terms(source, best):
         if Counter(re.findall(pattern, source)) != Counter(re.findall(pattern, best)):
             return safe_fallback(source)
     return best if best != source else safe_fallback(source)
+
+
+def simplify_for_readability(text):
+    """Keep all sentences and accept a rewrite only when its grade drops."""
+    sentences = re.split(r"(?<=[.!?])\s+(?=[A-Z0-9\"'(\[])", text)
+    rewrites = []
+    for sentence in sentences:
+        plain = safe_fallback(sentence, readability_mode=True)
+        if safeguards(plain) == safeguards(sentence) and score(plain) < score(sentence):
+            rewrites.append(plain)
+        else:
+            rewrites.append(sentence)
+
+    model_used = False
+    if engine.kind == "finetuned":
+        # Keep CPU work bounded and leave explicit quantities and negation in
+        # the conservative phrase-replacement path.
+        candidates = [
+            i for i, sentence in enumerate(sentences)
+            if score(sentence) >= 8 and not re.search(
+                r"\d|\b(?:not|no|without|never|only)\b", sentence, re.I
+            )
+        ]
+        candidates.sort(key=lambda i: (score(rewrites[i]), len(rewrites[i])), reverse=True)
+        deadline = time.monotonic() + 12.0
+        for i in candidates[:2]:
+            sentence = sentences[i]
+            rewrite = engine.rewrite(sentence, deadline=deadline)
+            if rewrite and safeguards(rewrite) == safeguards(sentence) and score(rewrite) < score(rewrites[i]):
+                rewrites[i] = rewrite
+                model_used = True
+            if time.monotonic() >= deadline:
+                break
+
+    result = " ".join(rewrites)
+    if score(result) >= score(text):
+        return text, "unchanged"
+    return result, "t5_assisted" if model_used else "phrase_rules"
 
 
 def bullets_for(text: str, n=None):
@@ -503,7 +550,7 @@ class Req(BaseModel):
 
 @app.get("/health")
 def health():
-    return {"ok": True, "model": engine.kind, "version": "bilingual-lite-2", "load_error": engine.load_error}
+    return {"ok": True, "model": engine.kind, "version": "bilingual-lite-3", "load_error": engine.load_error}
 
 
 @app.post("/simplify")
@@ -527,13 +574,10 @@ def run(req: Req):
         joined = " ".join(point if point.endswith((".", "!", "?")) else point + "." for point in bl)
         return {**base, "model": method, "simplified": joined, "bullets": bl,
                 "scoreAfter": score(joined), "chunks": 1}
-    if engine.kind != "finetuned":
-        raise HTTPException(503, "English model is " + engine.kind + ". Please retry shortly.")
-    # Model 1 gate: only hard text goes to the simplifier
-    if before < 8:
-        return {**base, "simplified": text, "bullets": [], "scoreAfter": before, "chunks": 0, "gated": True}
-    out, n = simplify_long(text)
-    return {**base, "simplified": out, "bullets": [], "scoreAfter": score(out), "chunks": n}
+    out, method = simplify_for_readability(text)
+    model = "finetuned" if method == "t5_assisted" else "english_rules"
+    return {**base, "model": model, "simplification_method": method, "simplified": out,
+            "bullets": [], "scoreAfter": score(out), "chunks": 1 if out != text else 0}
 
 
 def fix_pdf_text(t: str) -> str:
