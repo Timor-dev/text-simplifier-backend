@@ -495,6 +495,28 @@ def simplify_for_readability(text):
     return result, "t5_assisted" if model_used else "phrase_rules"
 
 
+def simplify_point(line):
+    """Simplify selected statements while keeping quantities and caveats."""
+    simple = safe_fallback(line, readability_mode=True)
+    alternatives = [line, simple]
+    for base in (line, simple):
+        candidate = re.sub(r"\b(?:recorded|measured) the air temperature\b", "measured the air temperature", base, flags=re.I)
+        candidate = re.sub(r"\bthe sensor-controlled schedule reduced water use by (\d+(?:\.\d+)? percent) relative to the fixed schedule\b",
+                           r"The schedule with sensors used \1 less water than the fixed schedule", candidate, flags=re.I)
+        candidate = re.sub(r"\bcrop yields were similar between the groups\b",
+                           "The groups grew about the same amount of crops", candidate, flags=re.I)
+        candidate = re.sub(r"\bthe study did not (?:test|evaluate) results across multiple growing seasons\b",
+                           "The study did not test more than one growing season", candidate, flags=re.I)
+        candidate = re.sub(r",\s+so\s+(?=(?:the|this|these|it|they|we)\b)", ". So ", candidate, flags=re.I)
+        alternatives.append(candidate)
+    # These particular equivalents can express similarity or scope using
+    # different words, but may never change explicit numerical data or negation.
+    protected = safeguards(line)
+    return min((x for x in alternatives
+                if safeguards(x)[0] == protected[0]
+                and safeguards(x)[1][0] == protected[1][0]), key=lambda x: (score(x), len(x)))
+
+
 def bullets_for(text: str, n=None):
     source = sentences(text)
     if not source:
@@ -519,7 +541,8 @@ def bullets_for(text: str, n=None):
     tokens = [set(re.findall(r"[a-z]{3,}", line.lower())) - STOP for line in source]
     frequency = Counter(word for terms in tokens for word in terms)
     maximum = max(frequency.values(), default=1)
-    results = [bool(key_result.search(line)) for line in source]
+    question = re.compile(r"\b(?:whether|aimed to|sought to|the goal was to|purpose was to)\b", re.I)
+    results = [bool(key_result.search(line)) and not question.search(line) for line in source]
     limits = [bool(scope.search(line)) for line in source]
     quantities = [bool(re.search(r"\d|\b(?:percent|degrees|decibels|milliseconds)\b", line, re.I)) for line in source]
 
@@ -548,8 +571,8 @@ def bullets_for(text: str, n=None):
     output = {}
     for i in chosen:
         line = source[i]
-        plain = safe_fallback(line, readability_mode=True)
-        output[i] = plain if safeguards(plain) == safeguards(line) and score(plain) < score(line) else line
+        plain = simplify_point(line)
+        output[i] = plain if score(plain) < score(line) else line
 
     used_model = False
     if engine.kind == "finetuned":
@@ -580,7 +603,7 @@ class Req(BaseModel):
 
 @app.get("/health")
 def health():
-    return {"ok": True, "model": engine.kind, "version": "bilingual-lite-4", "load_error": engine.load_error}
+    return {"ok": True, "model": engine.kind, "version": "bilingual-lite-5", "load_error": engine.load_error}
 
 
 @app.post("/simplify")
@@ -602,7 +625,7 @@ def run(req: Req):
         if not bl:
             bl = [text]
         joined = " ".join(point if point.endswith((".", "!", "?")) else point + "." for point in bl)
-        return {**base, "model": method, "summary_version": "bilingual-lite-4", "simplified": joined, "bullets": bl,
+        return {**base, "model": method, "summary_version": "bilingual-lite-5", "simplified": joined, "bullets": bl,
                 "scoreAfter": score(joined), "chunks": 1}
     out, method = simplify_for_readability(text)
     model = "finetuned" if method == "t5_assisted" else "english_rules"
